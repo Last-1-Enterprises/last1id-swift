@@ -302,7 +302,8 @@ final class ClientFlowTests: XCTestCase {
         XCTAssertEqual(items["post_logout_redirect_uri"], redirect.absoluteString)
         XCTAssertEqual(items["state"], "logout-state")
         XCTAssertLessThan(endSession.absoluteString.utf8.count, 2_000)
-        XCTAssertNil(try await app.store.load())
+        let stored = try await app.store.load()
+        XCTAssertNil(stored)
     }
 
     func testSignOutClearsLocalSessionWhenRevokeFails() async throws {
