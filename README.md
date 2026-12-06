@@ -1,6 +1,6 @@
 # Last1ID
 
-Swift package for **Sign in with Last1 ID**. A third-party iOS or macOS app uses the same public OIDC provider as Last 1 Enterprises' own apps: authorization code, PKCE S256, and RS256 ID tokens from `https://auth.last1.id`.
+Swift package for **Sign in with Last1 ID**. A third-party iOS or macOS app uses the same public OIDC provider as Last 1 Enterprises' own apps: authorization code, PKCE S256, and RS256 or ML-DSA-65 ID tokens from `https://auth.last1.id`.
 
 The library product and the Swift module are both named `Last1ID`. It links only Apple frameworks (CryptoKit, Security, AuthenticationServices). There is no telemetry. Token values are not written to logs. `print`, `debugDescription`, and `dump` of the token types show `redacted`.
 
@@ -9,7 +9,7 @@ The library product and the Swift module are both named `Last1ID`. It links only
 | Platforms | iOS 16+, macOS 13+ |
 | Issuer | `https://auth.last1.id` |
 | License | Apache-2.0 (`LICENSE` in this folder) |
-| Version | 0.5.0, aligned with `@last1id/sdk` 0.5 |
+| Version | 0.6.0, aligned with last1.id ML-DSA-65 tokens |
 
 ## Install
 
@@ -19,7 +19,7 @@ Add the Swift package from [Last-1-Enterprises/last1id-swift](https://github.com
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Last-1-Enterprises/last1id-swift", from: "0.5.0"),
+    .package(url: "https://github.com/Last-1-Enterprises/last1id-swift", from: "0.6.0"),
 ],
 targets: [
     .target(
@@ -119,7 +119,7 @@ let profile = try await client.userInfo()
 try await client.signOut()
 ```
 
-`userInfo()` refreshes once when Last1 ID returns `invalid_token`. `signOut()` revokes the refresh token, deletes the Keychain item even if the network call fails, and returns the end-session URL. Open that URL to end the Last1 browser session. `endSessionURL()` builds the same URL without clearing the store. `revoke()` is the server call alone, so a failure can be retried. `email_verified` is kept only when it is a JSON boolean. A string value is dropped and the rest of the token is accepted. The issuer sends a boolean. `session.idToken` is the raw token.
+`userInfo()` refreshes once when Last1 ID returns `invalid_token`. `signOut()` revokes the refresh token, deletes the Keychain item even if the network call fails, and returns the end-session URL. Open that URL to end the Last1 browser session. `endSessionURL()` builds the same URL without clearing the store. The logout URL sends `client_id` (and `post_logout_redirect_uri` when you pass one). It does not put the ID token in `id_token_hint`, because an ML-DSA-65 token is about 5 KB. `revoke()` is the server call alone, so a failure can be retried. `email_verified` is kept only when it is a JSON boolean. A string value is dropped and the rest of the token is accepted. The issuer sends a boolean. `session.idToken` is the raw token.
 
 ## Backend exchange
 
@@ -164,7 +164,7 @@ client_secret=<server secret>
 code_verifier=<handoff.codeVerifier>
 ```
 
-Then the backend checks the ID token: RS256, `iss`, `aud`/`azp`, `exp`, `iat`, `nbf` (60 seconds of skew), and `nonce == handoff.nonce`. `aud` is the App ID slug. On Apple platforms, `Last1IDIDTokenVerifier` does that check. Pass `audience: [slug]` when the confidential client's `client_id` is still the row UUID. Reject `alg` of `none` or `HS256`.
+Then the backend checks the ID token: `alg` `RS256` or `ML-DSA-65`, `iss`, `aud`/`azp`, `exp`, `iat`, `nbf` (60 seconds of skew), and `nonce == handoff.nonce`. `aud` is the App ID slug. On Apple platforms, `Last1IDIDTokenVerifier` does that check. Pass `audience: [slug]` when the confidential client's `client_id` is still the row UUID. Reject `alg` of `none` or `HS256`. ML-DSA-65 needs iOS 26 or macOS 26.
 
 `state` is checked on the device before the handoff is returned. It is not part of the handoff.
 
@@ -172,16 +172,16 @@ Then the backend checks the ID token: RS256, `iss`, `aud`/`azp`, `exp`, `iat`, `
 
 `Last1IDIDTokenVerifier` and the code exchange path both:
 
-- Accept `alg` `RS256` only. `none`, `HS256`, and any other algorithm fail before a key is used.
+- Accept `alg` `RS256` or `ML-DSA-65`. The header alg is checked against that allowlist. `none`, `HS256`, and any other algorithm fail before a key is used. The JWK type must match the alg: RSA for RS256, AKP with `pub` for ML-DSA-65.
 - Resolve `kid` from the issuer JWKS. The set is cached. Concurrent checks share one in-flight fetch, and a cold cache is fetched once. An unknown `kid` is fetched again after 45 seconds. That refetch replaces the whole set, so a removed key is no longer trusted.
 - Reject a `kid` that is not in `allowedKeyIDs` when that list is set. Leave the list nil unless you ship key updates with the app. A stale pin breaks sign-in at rotation.
-- Verify the signature with `SecKey` (RSA PKCS#1 v1.5, SHA-256).
+- Verify RS256 with `SecKey` (RSA PKCS#1 v1.5, SHA-256). Verify ML-DSA-65 with CryptoKit `MLDSA65` on iOS 26 and macOS 26. Older systems throw `algorithmUnavailable` and do not clear the Keychain on refresh.
 - Require `iss` to match the configured issuer. Discovery is refused when its `issuer` or its endpoints are not that https host.
 - Require `aud` to contain the expected audience. That value defaults to `clientID`, the App ID slug. Pass `audience` when `clientID` is still the row UUID. If `azp` is present it must be one of those values. If `aud` has more than one value, `azp` is required.
 - Apply a 60 second skew to `exp`, `iat`, and `nbf`.
 - Require `nonce` to match the value sent on the authorize request.
 
-Discovery is fetched from `{issuer}/.well-known/openid-configuration` and cached for the life of the client. `discovery(forceRefresh: true)` replaces that cache and drops the JWKS verifier built from it. The live provider advertises response type `code`, PKCE `S256`, token auth `none` / `client_secret_basic` / `client_secret_post`, ID tokens `RS256`, and `prompt` `none`.
+Discovery is fetched from `{issuer}/.well-known/openid-configuration` and cached for the life of the client. `discovery(forceRefresh: true)` replaces that cache and drops the JWKS verifier built from it. The live provider advertises response type `code`, PKCE `S256`, token auth `none` / `client_secret_basic` / `client_secret_post`, ID tokens `RS256` and `ML-DSA-65`, and `prompt` `none`.
 
 ## Silent sign-in
 
@@ -195,7 +195,7 @@ let session = try await signIn.signIn(prompt: "none") {
 
 ## Refresh
 
-Refresh tokens rotate. Concurrent callers share one in-flight refresh through the client actor, so a burst of 401s does not present the same refresh token twice. When the refresh response includes an `id_token`, the SDK verifies it with no nonce and requires `iss`, `sub`, and `aud` to match the stored ID token before saving it. The stored token is not signature-checked again, so a signing-key rotation does not sign the person out. A second use of an already-rotated token is `invalid_grant`, and Last1 ID revokes the rest of that grant. The SDK then clears the local session.
+Refresh tokens rotate. Concurrent callers share one in-flight refresh through the client actor, so a burst of 401s does not present the same refresh token twice. When the refresh response includes an `id_token`, the SDK verifies it with no nonce and requires `iss`, `sub`, and `aud` to match the stored ID token before saving it. The stored token is not signature-checked again, so a signing-key rotation does not sign the person out. If that new token uses an alg this device cannot verify (`none`, HMAC, or ML-DSA-65 before iOS 26 / macOS 26), the refresh fails and the Keychain session stays. A second use of an already-rotated token is `invalid_grant`, and Last1 ID revokes the rest of that grant. The SDK then clears the local session.
 
 Do not loop on a transport failure. If the response is lost after the server has rotated, retrying the old refresh token kills the grant. Ask the person to sign in again.
 

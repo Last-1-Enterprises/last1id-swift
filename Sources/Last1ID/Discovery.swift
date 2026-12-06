@@ -75,8 +75,8 @@ public struct Last1IDDiscovery: Sendable, Equatable {
             throw Last1IDError.discovery("response_types_supported does not include code")
         }
         let algorithms = Last1JSON.stringArray(json["id_token_signing_alg_values_supported"]) ?? []
-        if !algorithms.contains("RS256") {
-            throw Last1IDError.discovery("id_token_signing_alg_values_supported does not include RS256")
+        if !algorithms.contains("RS256") && !algorithms.contains("ML-DSA-65") {
+            throw Last1IDError.discovery("id_token_signing_alg_values_supported does not include RS256 or ML-DSA-65")
         }
         let authMethods = Last1JSON.stringArray(json["token_endpoint_auth_methods_supported"]) ?? []
         if !authMethods.contains("none") {

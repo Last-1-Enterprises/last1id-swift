@@ -1,0 +1,86 @@
+name: CI
+
+# Mac only. Do not move this job to a GitHub-hosted runner.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift:
+    runs-on: [self-hosted, l1e-mac]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Swift test
+        run: |
+          set -euo pipefail
+          if command -v swift >/dev/null 2>&1; then
+            swift test
+          elif command -v xcrun >/dev/null 2>&1; then
+            xcrun swift test
+          else
+            echo "swift is not on PATH and xcrun is not available."
+            exit 1
+          fi
+
+      - name: iOS simulator test
+        run: |
+          set -euo pipefail
+          if ! command -v xcodebuild >/dev/null 2>&1; then
+            echo "xcodebuild is not available."
+            exit 1
+          fi
+          if ! command -v xcrun >/dev/null 2>&1; then
+            echo "xcrun is not available."
+            exit 1
+          fi
+          uuid='[0-9A-Fa-f]\{8\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{12\}'
+          dest=""
+          devices=""
+          for attempt in 1 2 3; do
+            devices="$(xcrun simctl list devices available 2>&1 || true)"
+            set +o pipefail
+            dest="$(printf '%s\n' "${devices}" | sed -n "s/.*iPhone.*(\(${uuid}\)) (.*/\1/p" | head -n 1)"
+            set -o pipefail
+            if [[ -n "${dest}" ]]; then
+              break
+            fi
+            echo "No iPhone simulator listed on attempt ${attempt}."
+            if [[ "${attempt}" -lt 3 ]]; then
+              sleep 5
+            fi
+          done
+          destinations=""
+          if [[ -z "${dest}" ]]; then
+            destinations="$(xcodebuild -scheme Last1ID -showdestinations 2>&1 || true)"
+            set +o pipefail
+            dest="$(printf '%s\n' "${destinations}" | sed -n "s/.*platform:iOS Simulator,.* id:\(${uuid}\).*name:.*iPhone.*/\1/p" | head -n 1)"
+            if [[ -z "${dest}" ]]; then
+              dest="$(printf '%s\n' "${destinations}" | sed -n "s/.*platform:iOS Simulator,.* id:\(${uuid}\).*/\1/p" | head -n 1)"
+            fi
+            set -o pipefail
+          fi
+          if [[ -z "${dest}" ]]; then
+            echo "simctl devices:"
+            printf '%s\n' "${devices}"
+            echo "xcodebuild destinations:"
+            printf '%s\n' "${destinations}"
+            echo "No iOS Simulator destination is available."
+            exit 1
+          fi
+          echo "Using iOS Simulator ${dest}"
+          xcodebuild -scheme Last1ID -destination "platform=iOS Simulator,id=${dest}" -parallel-testing-enabled NO test

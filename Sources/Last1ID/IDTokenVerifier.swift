@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 @preconcurrency import Security
 
@@ -67,6 +68,14 @@ public struct Last1IDIDTokenVerifier: Sendable {
         self.cache = JWKSCache(now: now)
     }
 
+    /// JOSE algorithms this verifier will use. Chosen from the JWS
+    /// header, never from the JWK. `none` and every other alg fail
+    /// before a key is fetched.
+    static let allowedAlgorithms: Set<String> = ["RS256", AKPPublicKey.algorithm]
+    /// Compact JWS signature cap. ML-DSA-65 signatures are 3309 bytes.
+    static let maximumSignatureBytes = 4096
+    static let maximumRS256SignatureBytes = 1024
+
     public func verify(_ token: String, expectedNonce: String?) async throws -> Last1IDIDTokenClaims {
         guard token.utf8.count <= 16_384 else { throw Last1IDError.idToken(.malformed) }
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
@@ -76,17 +85,26 @@ public struct Last1IDIDTokenVerifier: Sendable {
             throw Last1IDError.idToken(.malformed)
         }
         let algorithm = Last1JSON.string(header["alg"]) ?? ""
-        guard algorithm == "RS256" else {
+        guard Self.allowedAlgorithms.contains(algorithm) else {
             throw Last1IDError.idToken(.unsupportedAlgorithm)
         }
         if header["crit"] != nil {
             throw Last1IDError.idToken(.unsupportedAlgorithm)
         }
+        if algorithm == AKPPublicKey.algorithm {
+            try Self.requireMLDSA65()
+        }
         guard let payloadData = Base64URL.decode(String(parts[1])),
               let signature = Base64URL.decode(String(parts[2])),
               !signature.isEmpty,
-              signature.count <= 1024,
+              signature.count <= Self.maximumSignatureBytes,
               let payload = Last1JSON.object(from: payloadData, maximumBytes: 16_384) else {
+            throw Last1IDError.idToken(.malformed)
+        }
+        if algorithm == "RS256", signature.count > Self.maximumRS256SignatureBytes {
+            throw Last1IDError.idToken(.malformed)
+        }
+        if algorithm == AKPPublicKey.algorithm, signature.count != AKPPublicKey.signatureBytes {
             throw Last1IDError.idToken(.malformed)
         }
         guard let kid = Last1JSON.string(header["kid"]), !kid.isEmpty, kid.count <= 256 else {
@@ -100,16 +118,63 @@ public struct Last1IDIDTokenVerifier: Sendable {
             try await self.fetchJWKS()
         }
         let signingInput = Data((String(parts[0]) + "." + String(parts[1])).utf8)
-        var error: Unmanaged<CFError>?
-        let verified = SecKeyVerifySignature(
-            key,
-            .rsaSignatureMessagePKCS1v15SHA256,
-            signingInput as CFData,
-            signature as CFData,
-            &error
+        try Self.verifySignature(
+            algorithm: algorithm,
+            key: key,
+            signingInput: signingInput,
+            signature: signature
         )
-        guard verified else { throw Last1IDError.idToken(.badSignature) }
         return try claims(from: payload, expectedNonce: expectedNonce)
+    }
+
+    /// ML-DSA-65 needs CryptoKit on iOS 26 / macOS 26. Older systems
+    /// fail closed so a refresh cannot treat this as a dead grant.
+    static func requireMLDSA65() throws {
+        if #available(iOS 26, macOS 26, *) {
+            return
+        }
+        throw Last1IDError.idToken(.algorithmUnavailable)
+    }
+
+    static func verifySignature(
+        algorithm: String,
+        key: Last1IDJWKPublicKey,
+        signingInput: Data,
+        signature: Data
+    ) throws {
+        switch (algorithm, key) {
+        case ("RS256", .rsa(let secKey)):
+            var error: Unmanaged<CFError>?
+            let verified = SecKeyVerifySignature(
+                secKey,
+                .rsaSignatureMessagePKCS1v15SHA256,
+                signingInput as CFData,
+                signature as CFData,
+                &error
+            )
+            guard verified else { throw Last1IDError.idToken(.badSignature) }
+        case (AKPPublicKey.algorithm, .mlDsa65(let publicKey)):
+            if #available(iOS 26, macOS 26, *) {
+                try verifyMLDSA65(publicKey: publicKey, signingInput: signingInput, signature: signature)
+            } else {
+                throw Last1IDError.idToken(.algorithmUnavailable)
+            }
+        default:
+            throw Last1IDError.idToken(.unsupportedAlgorithm)
+        }
+    }
+
+    @available(iOS 26, macOS 26, *)
+    static func verifyMLDSA65(publicKey: Data, signingInput: Data, signature: Data) throws {
+        let key: MLDSA65.PublicKey
+        do {
+            key = try MLDSA65.PublicKey(rawRepresentation: publicKey)
+        } catch {
+            throw Last1IDError.idToken(.keyImportFailed)
+        }
+        guard key.isValidSignature(signature, for: signingInput) else {
+            throw Last1IDError.idToken(.badSignature)
+        }
     }
 
     /// Reads `iss`, `sub`, and `aud` without checking the signature or lifetime.
@@ -209,7 +274,7 @@ public struct Last1IDIDTokenVerifier: Sendable {
         )
     }
 
-    private func fetchJWKS() async throws -> [String: SecKey] {
+    private func fetchJWKS() async throws -> [String: Last1IDJWKPublicKey] {
         var request = URLRequest(url: jwksURL)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -233,12 +298,19 @@ public struct Last1IDIDTokenVerifier: Sendable {
               let keys = json["keys"] as? [Any] else {
             throw Last1IDError.idToken(.unknownKeyID)
         }
-        var parsed: [String: SecKey] = [:]
+        var parsed: [String: Last1IDJWKPublicKey] = [:]
         for item in keys.prefix(32) {
-            guard let object = item as? [String: Any], let rsa = RSAPublicKey.fromJWK(object) else { continue }
-            if parsed[rsa.kid] != nil { continue }
-            guard let key = try? rsa.secKey() else { continue }
-            parsed[rsa.kid] = key
+            guard let object = item as? [String: Any] else { continue }
+            if let rsa = RSAPublicKey.fromJWK(object) {
+                if parsed[rsa.kid] != nil { continue }
+                guard let key = try? rsa.secKey() else { continue }
+                parsed[rsa.kid] = .rsa(key)
+                continue
+            }
+            if let akp = AKPPublicKey.fromJWK(object) {
+                if parsed[akp.kid] != nil { continue }
+                parsed[akp.kid] = .mlDsa65(akp.publicKey)
+            }
         }
         return parsed
     }
@@ -264,11 +336,11 @@ private final class JWKSCache: @unchecked Sendable {
 
     private let lock = NSLock()
     private let now: @Sendable () -> Date
-    private var keys: [String: SecKey] = [:]
+    private var keys: [String: Last1IDJWKPublicKey] = [:]
     private var fetched = false
     private var fetchedAt: Date?
     private var failedAt: Date?
-    private var inFlight: Task<[String: SecKey], Error>?
+    private var inFlight: Task<[String: Last1IDJWKPublicKey], Error>?
     private var generation = 0
 
     init(now: @escaping @Sendable () -> Date) {
@@ -277,8 +349,8 @@ private final class JWKSCache: @unchecked Sendable {
 
     func key(
         kid: String,
-        fetch: @escaping @Sendable () async throws -> [String: SecKey]
-    ) async throws -> SecKey {
+        fetch: @escaping @Sendable () async throws -> [String: Last1IDJWKPublicKey]
+    ) async throws -> Last1IDJWKPublicKey {
         if let cached = existing(kid) { return cached }
         let loaded = try await load(fetch)
         if let key = loaded[kid] { return key }
@@ -286,14 +358,14 @@ private final class JWKSCache: @unchecked Sendable {
     }
 
     private enum FetchPlan {
-        case cached([String: SecKey])
-        case join(Task<[String: SecKey], Error>)
-        case started(Int, Task<[String: SecKey], Error>)
+        case cached([String: Last1IDJWKPublicKey])
+        case join(Task<[String: Last1IDJWKPublicKey], Error>)
+        case started(Int, Task<[String: Last1IDJWKPublicKey], Error>)
     }
 
     private func load(
-        _ fetch: @escaping @Sendable () async throws -> [String: SecKey]
-    ) async throws -> [String: SecKey] {
+        _ fetch: @escaping @Sendable () async throws -> [String: Last1IDJWKPublicKey]
+    ) async throws -> [String: Last1IDJWKPublicKey] {
         switch plan(fetch) {
         case .cached(let snapshot):
             return snapshot
@@ -316,7 +388,7 @@ private final class JWKSCache: @unchecked Sendable {
 
     /// Synchronous so the lock is not taken from an async function.
     private func plan(
-        _ fetch: @escaping @Sendable () async throws -> [String: SecKey]
+        _ fetch: @escaping @Sendable () async throws -> [String: Last1IDJWKPublicKey]
     ) -> FetchPlan {
         lock.lock()
         defer { lock.unlock() }
@@ -336,14 +408,14 @@ private final class JWKSCache: @unchecked Sendable {
         return .started(id, task)
     }
 
-    private func existing(_ kid: String) -> SecKey? {
+    private func existing(_ kid: String) -> Last1IDJWKPublicKey? {
         lock.lock()
         defer { lock.unlock() }
         return keys[kid]
     }
 
     /// Replaces the whole set. A kid that is gone from the new JWKS is no longer trusted.
-    private func commit(id: Int, loaded: [String: SecKey]) {
+    private func commit(id: Int, loaded: [String: Last1IDJWKPublicKey]) {
         lock.lock()
         defer { lock.unlock() }
         guard id == generation else { return }

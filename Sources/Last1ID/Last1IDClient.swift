@@ -231,7 +231,6 @@ public actor Last1IDClient {
     ) async throws -> URL {
         let tokens = try await tokenStore.load()
         let url = await endSessionURL(
-            idTokenHint: tokens?.idToken,
             postLogoutRedirectURI: postLogoutRedirectURI,
             state: state
         )
@@ -250,8 +249,14 @@ public actor Last1IDClient {
 
     /// RP-Initiated Logout URL. Uses discovery `end_session_endpoint`
     /// when it is on the issuer origin, otherwise `{issuer}/oauth/logout`.
+    ///
+    /// ML-DSA-65 ID tokens are about 5 KB, which overflows a query
+    /// `id_token_hint`. last1.id logout accepts `client_id` and an
+    /// optional `post_logout_redirect_uri` without a hint: a known
+    /// client gets the confirm page. `idTokenHint` is kept on the
+    /// signature so existing callers compile, and is not sent.
     public func endSessionURL(
-        idTokenHint: String? = nil,
+        idTokenHint _: String? = nil,
         postLogoutRedirectURI: URL? = nil,
         state: String? = nil
     ) async -> URL {
@@ -265,15 +270,6 @@ public actor Last1IDClient {
             return base
         }
         var items = components.queryItems ?? []
-        let hint: String?
-        if let idTokenHint, !idTokenHint.isEmpty {
-            hint = idTokenHint
-        } else {
-            hint = (try? await tokenStore.load())?.idToken
-        }
-        if let hint, !hint.isEmpty {
-            items.append(URLQueryItem(name: "id_token_hint", value: hint))
-        }
         items.append(URLQueryItem(name: "client_id", value: configuration.clientID))
         if let postLogoutRedirectURI {
             items.append(URLQueryItem(name: "post_logout_redirect_uri", value: postLogoutRedirectURI.absoluteString))
@@ -322,8 +318,24 @@ public actor Last1IDClient {
             try await tokenStore.save(parsed.tokens)
             return parsed.tokens
         } catch {
-            try? await tokenStore.clear()
+            if !Self.preservesSessionOnRefreshFailure(error) {
+                try? await tokenStore.clear()
+            }
             throw error
+        }
+    }
+
+    /// An unsupported alg (including ML-DSA-65 on older OS versions)
+    /// must not look like a dead refresh grant. Keep the Keychain so
+    /// the person can sign in again after upgrading, or keep using
+    /// the existing RS256 session.
+    static func preservesSessionOnRefreshFailure(_ error: Error) -> Bool {
+        guard let error = error as? Last1IDError else { return false }
+        switch error {
+        case .idToken(.unsupportedAlgorithm), .idToken(.algorithmUnavailable):
+            return true
+        default:
+            return false
         }
     }
 
