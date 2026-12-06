@@ -19,6 +19,45 @@ final class IDTokenVerificationTests: XCTestCase {
         fixture = nil
     }
 
+    func testAlgorithmUnavailableHasAClearErrorMessage() {
+        let error = Last1IDError.idToken(.algorithmUnavailable)
+        XCTAssertEqual(error.localizedDescription, "ML-DSA-65 ID tokens require iOS 26 or macOS 26.")
+    }
+
+    func testAKPKeyParsesThePubMember() {
+        XCTAssertNil(AKPPublicKey.fromJWK(fixture.jwk))
+        XCTAssertNil(AKPPublicKey.fromJWK([
+            "kty": "AKP",
+            "alg": "ML-DSA-65",
+            "kid": "last1-mldsa65",
+            "pub": Base64URL.encode(Data(repeating: 0x03, count: 32)),
+        ]))
+        XCTAssertNil(AKPPublicKey.fromJWK([
+            "kty": "AKP",
+            "alg": "ML-DSA-87",
+            "kid": "last1-mldsa65",
+            "pub": Base64URL.encode(Data(repeating: 0x03, count: AKPPublicKey.publicKeyBytes)),
+        ]))
+        let parsed = AKPPublicKey.fromJWK([
+            "kty": "AKP",
+            "alg": "ML-DSA-65",
+            "use": "sig",
+            "kid": "last1-mldsa65",
+            "pub": Base64URL.encode(Data(repeating: 0x03, count: AKPPublicKey.publicKeyBytes)),
+        ])
+        XCTAssertEqual(parsed?.kid, "last1-mldsa65")
+        XCTAssertEqual(parsed?.publicKey.count, AKPPublicKey.publicKeyBytes)
+        XCTAssertNil(RSAPublicKey.fromJWK(parsed.map {
+            [
+                "kty": "AKP",
+                "alg": "ML-DSA-65",
+                "use": "sig",
+                "kid": $0.kid,
+                "pub": Base64URL.encode($0.publicKey),
+            ]
+        } ?? [:]))
+    }
+
     func testRSAKeyRoundTrip() throws {
         let key = try RSAPublicKey.fromJWK(fixture.jwk)?.secKey()
         let message = Data("last1".utf8)
@@ -197,6 +236,24 @@ final class IDTokenVerificationTests: XCTestCase {
         XCTAssertEqual(fetches, 0)
     }
 
+    func testRS256SignatureOver1024BytesIsMalformed() async throws {
+        var fetches = 0
+        MockURLProtocol.register(host: host) { _ in
+            fetches += 1
+            return MockResponse(body: jwks([self.fixture.jwk]))
+        }
+        let token = unsignedJWT(
+            alg: "RS256",
+            kid: "test-key",
+            payload: idTokenPayload(issuer: issuer),
+            signature: Data(repeating: 0x01, count: 1025)
+        )
+        await XCTAssertThrowsIDToken(.malformed) {
+            _ = try await self.makeVerifier().verify(token, expectedNonce: "nonce-1")
+        }
+        XCTAssertEqual(fetches, 0)
+    }
+
     func testHS256IsRejected() async throws {
         var fetches = 0
         MockURLProtocol.register(host: host) { _ in
@@ -370,6 +427,144 @@ final class IDTokenVerificationTests: XCTestCase {
         let tampered = "\(parts[0]).\(parts[1]).\(Base64URL.encode(signature))"
         await XCTAssertThrowsIDToken(.badSignature) {
             _ = try await self.makeVerifier().verify(tampered, expectedNonce: "nonce-1")
+        }
+    }
+
+    func testRS256StillVerifiesWhenJWKSAlsoHasAnAKPKey() async throws {
+        let fetches = FetchCount()
+        MockURLProtocol.register(host: host) { _ in
+            _ = fetches.increment()
+            var akp: [String: Any] = [
+                "kty": "AKP",
+                "alg": "ML-DSA-65",
+                "use": "sig",
+                "kid": "last1-mldsa65",
+                "pub": Base64URL.encode(Data(repeating: 0x03, count: AKPPublicKey.publicKeyBytes)),
+            ]
+            if #available(iOS 26, macOS 26, *) {
+                if let live = try? MLDSA65Fixture.make(kid: "last1-mldsa65") {
+                    akp = live.jwk
+                }
+            }
+            return MockResponse(body: jwks([self.fixture.jwk, akp]))
+        }
+        let token = try token(payload: idTokenPayload(issuer: issuer))
+        let claims = try await makeVerifier().verify(token, expectedNonce: "nonce-1")
+        XCTAssertEqual(claims.sub, "11111111-1111-1111-1111-111111111111")
+        XCTAssertEqual(fetches.value, 1)
+    }
+
+    func testRS256HeaderWithAKPKeyIsRejected() async throws {
+        let fetches = FetchCount()
+        MockURLProtocol.register(host: host) { _ in
+            _ = fetches.increment()
+            return MockResponse(body: jwks([[
+                "kty": "AKP",
+                "alg": "ML-DSA-65",
+                "use": "sig",
+                "kid": "last1-mldsa65",
+                "pub": Base64URL.encode(Data(repeating: 0x03, count: AKPPublicKey.publicKeyBytes)),
+            ]]))
+        }
+        let token = try fixture.sign(
+            header: ["alg": "RS256", "typ": "JWT", "kid": "last1-mldsa65"],
+            payload: idTokenPayload(issuer: issuer)
+        )
+        await XCTAssertThrowsIDToken(.unsupportedAlgorithm) {
+            _ = try await self.makeVerifier().verify(token, expectedNonce: "nonce-1")
+        }
+        XCTAssertEqual(fetches.value, 1)
+    }
+
+    func testMLDSA65HeaderWithRSAKeyIsRejected() async throws {
+        serveKey()
+        let token = unsignedJWT(
+            alg: "ML-DSA-65",
+            kid: "test-key",
+            payload: idTokenPayload(issuer: issuer),
+            signature: Data(repeating: 0x07, count: AKPPublicKey.signatureBytes)
+        )
+        if #available(iOS 26, macOS 26, *) {
+            await XCTAssertThrowsIDToken(.unsupportedAlgorithm) {
+                _ = try await self.makeVerifier().verify(token, expectedNonce: "nonce-1")
+            }
+        } else {
+            await XCTAssertThrowsIDToken(.algorithmUnavailable) {
+                _ = try await self.makeVerifier().verify(token, expectedNonce: "nonce-1")
+            }
+        }
+    }
+
+    func testMLDSA65IsUnavailableOnOlderOSWithoutFetching() async throws {
+        if #available(iOS 26, macOS 26, *) {
+            throw XCTSkip("algorithmUnavailable is only thrown before iOS 26 / macOS 26")
+        }
+        let fetches = FetchCount()
+        MockURLProtocol.register(host: host) { _ in
+            _ = fetches.increment()
+            return MockResponse(body: jwks([self.fixture.jwk]))
+        }
+        let token = unsignedJWT(
+            alg: "ML-DSA-65",
+            kid: "last1-mldsa65",
+            payload: idTokenPayload(issuer: issuer),
+            signature: Data(repeating: 0x07, count: AKPPublicKey.signatureBytes)
+        )
+        await XCTAssertThrowsIDToken(.algorithmUnavailable) {
+            _ = try await self.makeVerifier().verify(token, expectedNonce: "nonce-1")
+        }
+        XCTAssertEqual(fetches.value, 0)
+    }
+
+    func testValidMLDSA65Token() async throws {
+        guard #available(iOS 26, macOS 26, *) else {
+            throw XCTSkip("ML-DSA-65 requires iOS 26 or macOS 26")
+        }
+        let lattice = try MLDSA65Fixture.make(kid: "last1-mldsa65")
+        XCTAssertEqual(lattice.publicKey.count, AKPPublicKey.publicKeyBytes)
+        MockURLProtocol.register(host: host) { _ in
+            MockResponse(body: jwks([lattice.jwk]))
+        }
+        let token = try lattice.sign(
+            header: ["alg": "ML-DSA-65", "typ": "JWT", "kid": "last1-mldsa65"],
+            payload: idTokenPayload(issuer: issuer)
+        )
+        let signature = Data(base64URL: String(token.split(separator: ".")[2]))
+        XCTAssertEqual(signature.count, AKPPublicKey.signatureBytes)
+        let claims = try await makeVerifier().verify(token, expectedNonce: "nonce-1")
+        XCTAssertEqual(claims.sub, "11111111-1111-1111-1111-111111111111")
+        XCTAssertEqual(claims.email, "ada@example.com")
+        XCTAssertEqual(claims.nonce, "nonce-1")
+        var tamperedSignature = signature
+        tamperedSignature[tamperedSignature.count - 1] ^= 0x01
+        let parts = token.split(separator: ".")
+        let tampered = "\(parts[0]).\(parts[1]).\(Base64URL.encode(tamperedSignature))"
+        await XCTAssertThrowsIDToken(.badSignature) {
+            _ = try await self.makeVerifier().verify(tampered, expectedNonce: "nonce-1")
+        }
+    }
+
+    func testAKPKeyWithWrongPublicKeyLengthIsIgnored() async throws {
+        MockURLProtocol.register(host: host) { _ in
+            MockResponse(body: jwks([[
+                "kty": "AKP",
+                "alg": "ML-DSA-65",
+                "use": "sig",
+                "kid": "last1-mldsa65",
+                "pub": Base64URL.encode(Data(repeating: 0x03, count: 32)),
+            ]]))
+        }
+        guard #available(iOS 26, macOS 26, *) else {
+            throw XCTSkip("unknown-kid path for AKP is covered on iOS 26 / macOS 26")
+        }
+        let token = unsignedJWT(
+            alg: "ML-DSA-65",
+            kid: "last1-mldsa65",
+            payload: idTokenPayload(issuer: issuer),
+            signature: Data(repeating: 0x07, count: AKPPublicKey.signatureBytes)
+        )
+        await XCTAssertThrowsIDToken(.unknownKeyID) {
+            _ = try await self.makeVerifier().verify(token, expectedNonce: "nonce-1")
         }
     }
 

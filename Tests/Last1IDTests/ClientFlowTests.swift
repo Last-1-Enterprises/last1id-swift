@@ -13,6 +13,24 @@ final class ClientFlowTests: XCTestCase {
         }
     }
 
+    func testDiscoveryAcceptsMLDSA65WithoutRS256() throws {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: discoveryDocument(issuer: "https://auth.last1.id")) as? [String: Any])
+        object["id_token_signing_alg_values_supported"] = ["ML-DSA-65"]
+        let parsed = try Last1IDDiscovery.parse(data: jsonData(object), expectedIssuer: "https://auth.last1.id")
+        XCTAssertEqual(parsed.idTokenSigningAlgValuesSupported, ["ML-DSA-65"])
+    }
+
+    func testDiscoveryRejectsAnAlgListWithoutRS256OrMLDSA65() throws {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: discoveryDocument(issuer: "https://auth.last1.id")) as? [String: Any])
+        object["id_token_signing_alg_values_supported"] = ["ES256"]
+        XCTAssertThrowsError(try Last1IDDiscovery.parse(data: jsonData(object), expectedIssuer: "https://auth.last1.id")) { error in
+            guard case Last1IDError.discovery = error else {
+                XCTFail("unexpected \(error)")
+                return
+            }
+        }
+    }
+
     func testEndSessionEndpointIsOptionalAndMustStayOnIssuer() throws {
         var missing = try XCTUnwrap(JSONSerialization.jsonObject(with: discoveryDocument(issuer: "https://auth.last1.id")) as? [String: Any])
         missing.removeValue(forKey: "end_session_endpoint")
@@ -250,6 +268,43 @@ final class ClientFlowTests: XCTestCase {
         XCTAssertNil(stored)
     }
 
+    func testEndSessionURLOmitsIDTokenHint() async throws {
+        let app = TestApp()
+        MockURLProtocol.register(host: app.host) { request in
+            if request.url.path.contains("openid-configuration") {
+                return MockResponse(body: discoveryDocument(issuer: app.issuer.absoluteString))
+            }
+            if request.url.path.contains("revoke") {
+                return MockResponse(status: 200, body: Data())
+            }
+            return MockResponse(status: 404)
+        }
+        defer { MockURLProtocol.unregister(host: app.host) }
+        let longToken = unsignedJWT(
+            alg: "ML-DSA-65",
+            kid: "last1-mldsa65",
+            payload: idTokenPayload(issuer: app.issuer.absoluteString),
+            signature: Data(repeating: 0x07, count: AKPPublicKey.signatureBytes)
+        )
+        XCTAssertGreaterThan(longToken.utf8.count, 4_000)
+        try await app.store.save(Last1IDTokens(
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            idToken: longToken
+        ))
+        let redirect = URL(string: "myapp://signed-out")!
+        let endSession = try await app.client().signOut(postLogoutRedirectURI: redirect, state: "logout-state")
+        let items = Dictionary(uniqueKeysWithValues: (URLComponents(url: endSession, resolvingAgainstBaseURL: false)?.queryItems ?? []).compactMap { item in
+            item.value.map { (item.name, $0) }
+        })
+        XCTAssertNil(items["id_token_hint"])
+        XCTAssertEqual(items["client_id"], "example-app")
+        XCTAssertEqual(items["post_logout_redirect_uri"], redirect.absoluteString)
+        XCTAssertEqual(items["state"], "logout-state")
+        XCTAssertLessThan(endSession.absoluteString.utf8.count, 2_000)
+        XCTAssertNil(try await app.store.load())
+    }
+
     func testSignOutClearsLocalSessionWhenRevokeFails() async throws {
         let app = TestApp()
         MockURLProtocol.register(host: app.host) { request in
@@ -437,6 +492,158 @@ final class ClientFlowTests: XCTestCase {
         XCTAssertEqual(second.idToken, rotated)
         let stored = try await app.store.load()
         XCTAssertEqual(stored?.idToken, rotated)
+    }
+
+    func testRefreshDoesNotClearTheSessionForAnUnsupportedAlg() async throws {
+        let app = TestApp()
+        let keys = try RSAFixture.make(kid: "test-key")
+        let original = try keys.sign(
+            header: ["alg": "RS256", "typ": "JWT", "kid": "test-key"],
+            payload: idTokenPayload(issuer: app.issuer.absoluteString)
+        )
+        let unsupported = unsignedJWT(
+            alg: "HS256",
+            kid: "test-key",
+            payload: idTokenPayload(issuer: app.issuer.absoluteString),
+            signature: Data("hmac".utf8)
+        )
+        MockURLProtocol.register(host: app.host) { request in
+            if request.url.path.contains("openid-configuration") {
+                return MockResponse(body: discoveryDocument(issuer: app.issuer.absoluteString))
+            }
+            if request.url.path.contains("jwks") {
+                return MockResponse(body: jwks([keys.jwk]))
+            }
+            return MockResponse(body: tokenJSON(idToken: unsupported))
+        }
+        defer { MockURLProtocol.unregister(host: app.host) }
+        try await app.store.save(Last1IDTokens(
+            accessToken: "access-old",
+            refreshToken: "refresh-old",
+            idToken: original
+        ))
+        do {
+            _ = try await app.client().refresh()
+            XCTFail("expected unsupported algorithm")
+        } catch let error as Last1IDError {
+            XCTAssertEqual(error, .idToken(.unsupportedAlgorithm))
+        }
+        let stored = try await app.store.load()
+        XCTAssertEqual(stored?.refreshToken, "refresh-old")
+        XCTAssertEqual(stored?.idToken, original)
+    }
+
+    func testRefreshDoesNotClearTheSessionWhenMLDSA65IsUnavailable() async throws {
+        if #available(iOS 26, macOS 26, *) {
+            throw XCTSkip("algorithmUnavailable is only thrown before iOS 26 / macOS 26")
+        }
+        let app = TestApp()
+        let keys = try RSAFixture.make(kid: "test-key")
+        let original = try keys.sign(
+            header: ["alg": "RS256", "typ": "JWT", "kid": "test-key"],
+            payload: idTokenPayload(issuer: app.issuer.absoluteString)
+        )
+        let lattice = unsignedJWT(
+            alg: "ML-DSA-65",
+            kid: "last1-mldsa65",
+            payload: idTokenPayload(issuer: app.issuer.absoluteString),
+            signature: Data(repeating: 0x07, count: AKPPublicKey.signatureBytes)
+        )
+        MockURLProtocol.register(host: app.host) { request in
+            if request.url.path.contains("openid-configuration") {
+                return MockResponse(body: discoveryDocument(issuer: app.issuer.absoluteString))
+            }
+            return MockResponse(body: tokenJSON(idToken: lattice))
+        }
+        defer { MockURLProtocol.unregister(host: app.host) }
+        try await app.store.save(Last1IDTokens(
+            accessToken: "access-old",
+            refreshToken: "refresh-old",
+            idToken: original
+        ))
+        do {
+            _ = try await app.client().refresh()
+            XCTFail("expected algorithmUnavailable")
+        } catch let error as Last1IDError {
+            XCTAssertEqual(error, .idToken(.algorithmUnavailable))
+        }
+        let stored = try await app.store.load()
+        XCTAssertEqual(stored?.refreshToken, "refresh-old")
+        XCTAssertEqual(stored?.idToken, original)
+    }
+
+    func testRefreshVerifiesAnMLDSA65IDToken() async throws {
+        guard #available(iOS 26, macOS 26, *) else {
+            throw XCTSkip("ML-DSA-65 requires iOS 26 or macOS 26")
+        }
+        let app = TestApp()
+        let lattice = try MLDSA65Fixture.make(kid: "last1-mldsa65")
+        let original = try lattice.sign(
+            header: ["alg": "ML-DSA-65", "typ": "JWT", "kid": "last1-mldsa65"],
+            payload: idTokenPayload(
+                issuer: app.issuer.absoluteString,
+                nonce: "original-nonce",
+                iat: 1_700_000_000 - 3600,
+                exp: 1_700_000_000 - 120,
+                nbf: nil
+            )
+        )
+        let refreshed = try lattice.sign(
+            header: ["alg": "ML-DSA-65", "typ": "JWT", "kid": "last1-mldsa65"],
+            payload: idTokenPayload(
+                issuer: app.issuer.absoluteString,
+                nonce: "not-checked-on-refresh"
+            )
+        )
+        MockURLProtocol.register(host: app.host) { request in
+            if request.url.path.contains("openid-configuration") {
+                return MockResponse(body: discoveryDocument(issuer: app.issuer.absoluteString))
+            }
+            if request.url.path.contains("jwks") {
+                return MockResponse(body: jwks([lattice.jwk]))
+            }
+            return MockResponse(body: tokenJSON(idToken: refreshed))
+        }
+        defer { MockURLProtocol.unregister(host: app.host) }
+        try await app.store.save(Last1IDTokens(
+            accessToken: "access-old",
+            refreshToken: "refresh-old",
+            idToken: original
+        ))
+        let tokens = try await app.client().refresh()
+        XCTAssertEqual(tokens.idToken, refreshed)
+        let stored = try await app.store.load()
+        XCTAssertEqual(stored?.idToken, refreshed)
+    }
+
+    func testExchangeVerifiesAnMLDSA65Token() async throws {
+        guard #available(iOS 26, macOS 26, *) else {
+            throw XCTSkip("ML-DSA-65 requires iOS 26 or macOS 26")
+        }
+        let app = TestApp()
+        let lattice = try MLDSA65Fixture.make(kid: "last1-mldsa65")
+        let nonce = "nonce-from-app"
+        let idToken = try lattice.sign(
+            header: ["alg": "ML-DSA-65", "typ": "JWT", "kid": "last1-mldsa65"],
+            payload: idTokenPayload(issuer: app.issuer.absoluteString, nonce: nonce)
+        )
+        MockURLProtocol.register(host: app.host) { request in
+            if request.url.path.contains("openid-configuration") {
+                return MockResponse(body: discoveryDocument(issuer: app.issuer.absoluteString))
+            }
+            if request.url.path.contains("jwks") {
+                return MockResponse(body: jwks([lattice.jwk]))
+            }
+            return MockResponse(body: tokenJSON(idToken: idToken))
+        }
+        defer { MockURLProtocol.unregister(host: app.host) }
+        let session = try await app.client().exchangeAuthorizationCode(
+            code: "auth-code",
+            codeVerifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            nonce: nonce
+        )
+        XCTAssertEqual(session.claims.sub, "11111111-1111-1111-1111-111111111111")
+        XCTAssertEqual(session.idToken, idToken)
     }
 }
 

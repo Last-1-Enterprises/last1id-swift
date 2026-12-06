@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 @testable import Last1ID
 @preconcurrency import Security
@@ -175,6 +176,42 @@ struct RSAFixture {
     }
 }
 
+@available(iOS 26, macOS 26, *)
+struct MLDSA65Fixture {
+    let publicKey: Data
+    let jwk: [String: Any]
+    private let privateKey: MLDSA65.PrivateKey
+
+    static func make(kid: String) throws -> MLDSA65Fixture {
+        let privateKey = try MLDSA65.PrivateKey()
+        let publicKey = privateKey.publicKey.rawRepresentation
+        let jwk: [String: Any] = [
+            "kty": "AKP",
+            "alg": "ML-DSA-65",
+            "use": "sig",
+            "kid": kid,
+            "pub": Base64URL.encode(publicKey),
+        ]
+        return MLDSA65Fixture(publicKey: publicKey, jwk: jwk, privateKey: privateKey)
+    }
+
+    func sign(header: [String: Any], payload: [String: Any]) throws -> String {
+        let encodedHeader = Base64URL.encode(jsonData(header))
+        let encodedPayload = Base64URL.encode(jsonData(payload))
+        let signingInput = Data((encodedHeader + "." + encodedPayload).utf8)
+        let signature = try privateKey.signature(for: signingInput)
+        return encodedHeader + "." + encodedPayload + "." + Base64URL.encode(signature)
+    }
+}
+
+func unsignedJWT(alg: String, kid: String?, payload: [String: Any], signature: Data) -> String {
+    var header: [String: Any] = ["alg": alg, "typ": "JWT"]
+    if let kid { header["kid"] = kid }
+    let encodedHeader = Base64URL.encode(jsonData(header))
+    let encodedPayload = Base64URL.encode(jsonData(payload))
+    return encodedHeader + "." + encodedPayload + "." + Base64URL.encode(signature)
+}
+
 func rsaNumbers(from external: Data) throws -> (modulus: Data, exponent: Data) {
     if let parsed = try? DER.modulusAndExponent(fromPKCS1: external), parsed.modulus.count >= 200 {
         return parsed
@@ -250,7 +287,7 @@ func discoveryDocument(issuer: String) -> Data {
         "revocation_endpoint": "\(issuer)/oauth/revoke",
         "jwks_uri": "\(issuer)/.well-known/jwks.json",
         "response_types_supported": ["code"],
-        "id_token_signing_alg_values_supported": ["RS256"],
+        "id_token_signing_alg_values_supported": ["RS256", "ML-DSA-65"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": ["none"],

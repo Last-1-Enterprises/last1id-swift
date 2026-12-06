@@ -78,6 +78,8 @@ public enum Last1IDOAuthErrorCode: Equatable, Sendable {
 public enum Last1IDTokenFailure: String, Equatable, Sendable {
     case malformed
     case unsupportedAlgorithm
+    /// ML-DSA-65 tokens need iOS 26 or macOS 26. Older systems fail closed.
+    case algorithmUnavailable
     case unknownKeyID
     case keyNotAllowed
     case keyImportFailed
@@ -138,6 +140,9 @@ extension Last1IDError: LocalizedError {
         case .discovery(let reason):
             return "Last1 ID discovery: \(reason)"
         case .idToken(let failure):
+            if failure == .algorithmUnavailable {
+                return "ML-DSA-65 ID tokens require iOS 26 or macOS 26."
+            }
             return "ID token verification failed (\(failure.rawValue))."
         case .keychain(let status):
             return "Keychain error \(status)."
